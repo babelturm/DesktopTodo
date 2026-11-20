@@ -16,6 +16,18 @@ namespace DesktopTodo
     // Paint a cue without ever inserting placeholder text into the note value.
     class NoteInput : TextBox
     {
+        [StructLayout(LayoutKind.Sequential)]
+        struct ScrollInfo { public uint Size,Mask; public int Min,Max; public uint Page; public int Position,TrackPosition; }
+        [DllImport("user32.dll")]
+        static extern bool GetScrollInfo(IntPtr window,int bar,ref ScrollInfo info);
+        bool CanScrollText(int delta)
+        {
+            if(!Multiline || (ScrollBars & ScrollBars.Vertical)==0) return false;
+            var info=new ScrollInfo{Size=(uint)Marshal.SizeOf(typeof(ScrollInfo)),Mask=0x7};
+            if(!GetScrollInfo(Handle,1,ref info)) return false;
+            long last=Math.Max(info.Min,(long)info.Max-Math.Max(0L,(long)info.Page-1));
+            return delta>0 ? info.Position>info.Min : delta<0 && info.Position<last;
+        }
         public bool PlaceholderVisible { get { return TextLength == 0 && !Focused; } }
         public Color PlaceholderColor { get { return Color.FromArgb(162, 167, 178); } }
         protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
@@ -23,6 +35,19 @@ namespace DesktopTodo
         protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
         protected override void WndProc(ref Message m)
         {
+            if(m.Msg==0x20A)
+            {
+                int delta=unchecked((short)((m.WParam.ToInt64()>>16)&0xffff));
+                if(!CanScrollText(delta))
+                {
+                    var parent=Parent;while(parent!=null && !(parent is TaskListPanel)) parent=parent.Parent;
+                    var panel=parent as TaskListPanel;
+                    // A native multiline EDIT consumes wheel messages even when
+                    // it has no scrollable text. Chain to the detail page without
+                    // changing focus, caret or the note being edited.
+                    if(panel!=null) {panel.ScrollWheel(delta);m.Result=IntPtr.Zero;return;}
+                }
+            }
             base.WndProc(ref m);
             if (m.Msg != 0xF && m.Msg != 0x317 && m.Msg != 0x318) return;
             if (!PlaceholderVisible) return;

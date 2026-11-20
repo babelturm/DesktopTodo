@@ -40,6 +40,9 @@ namespace DesktopTodo
         TextBox detailTitleInput, notesInput;
         TaskInput stepInput;
         bool buildingDetails, detailDirty;
+        string detailSnapshot;
+        Todo detailBaseline;
+        DateTime metadataDay=DateTime.Today;
         FlatButton activeReminderButton;
 
         DialogResult ShowUtilityDialog(Form dialog)
@@ -78,40 +81,75 @@ namespace DesktopTodo
         static bool IsEditingText(Control control)
         { if (control is TextBoxBase && control.Focused) return true; return control.Controls.Cast<Control>().Any(IsEditingText); }
         string TaskMetadata(Todo task)
+        {return string.Join("  ·  ",TaskMetadataItems(task).Select(i=>i.Text));}
+        IEnumerable<TaskMetaItem> TaskMetadataItems(Todo task) {return TaskMetadataPresentation.Build(task,DateTimeOffset.Now);}
+        static string DetailSnapshot(Todo task)
+        {return new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(new{task.Text,task.Done,task.Important,task.ListId,task.Steps,task.Notes,task.DueDate,task.ReminderUtc,task.ReminderDeliveredUtc,task.ReminderCountdownMinutes,task.CreatedUtc});}
+        void ReturnFromDeletedDetail()
         {
-            var parts = new List<string>();
-            if (task.Steps.Count > 0) parts.Add(task.Steps.Count(s => s.Done) + "/" + task.Steps.Count + " 步");
-            if (task.DueDate != null) parts.Add("截止 " + DateTime.ParseExact(task.DueDate, "yyyy-MM-dd", CultureInfo.InvariantCulture).ToString("M月d日"));
-            if (task.ReminderUtc != null) parts.Add(task.ReminderDeliveredUtc != null ? "已提醒" : task.ReminderCountdownMinutes.HasValue ? "倒计时提醒" : "已设提醒");
-            if (!string.IsNullOrWhiteSpace(task.Notes)) parts.Add("有备注");
-            return string.Join("  ·  ", parts);
+            detailSaveTimer.Stop();detailDirty=false;detailId=null;detailBaseline=null;detailRoot.Visible=false;
+            foreach(var control in new Control[]{header,list,inputArea,footer}) control.Visible=true;
+            message="任务已从共享列表删除";
         }
         void OpenDetail(string id)
         {
             if (!SaveDetailDraft()) return;
             string targetList=service.State.Tasks.Single(t => t.Id==id).ListId;
-            if(service.State.SelectedListId!=targetList) service.SelectList(targetList);
-            detailId = id;
-            foreach (var control in new Control[] { header, list, inputArea, footer }) control.Visible = false;
-            detailRoot.Visible = true; detailRoot.BringToFront(); RefreshDetails(); LayoutDetails();
+            if(CurrentListId!=targetList) SelectCurrentList(targetList);
+            bool redraw=IsHandleCreated && Visible;if(redraw) Native.SendMessage(Handle,0xB,IntPtr.Zero,IntPtr.Zero);
+            SuspendLayout();
+            try
+            {
+                detailId=id;RefreshDetails();LayoutDetails();
+                foreach(var control in new Control[]{header,list,inputArea,footer}) control.Visible=false;
+                detailRoot.BringToFront();detailRoot.Visible=true;
+            }
+            finally {ResumeLayout(false);if(redraw) {Native.SendMessage(Handle,0xB,new IntPtr(1),IntPtr.Zero);Native.RedrawWindow(Handle,IntPtr.Zero,IntPtr.Zero,0x85);}}
         }
         bool CloseDetail()
         {
             if (!SaveDetailDraft()) return false;
+            if(detailListPopup!=null) detailListPopup.Close();
             detailSaveTimer.Stop(); detailRoot.Visible = false; detailId = null; detailDirty = false;
             foreach (var control in new Control[] { header, list, inputArea, footer }) control.Visible = true;
             RenderTasks(); Invalidate(true); return true;
         }
         bool SaveDetailDraft(bool showError = true, string removeStepId = null)
         {
+            if(detailId!=null && !service.State.Tasks.Any(t=>t.Id==detailId)) {ReturnFromDeletedDetail();return true;}
             if (buildingDetails || (!detailDirty && removeStepId == null) || detailId == null || detailTitleInput == null || notesInput == null) return true;
             if (stepEditors.Values.Any(e => e.IsComposing)) { detailSaveTimer.Start(); return false; }
             detailSaveTimer.Stop();
             try
             {
-                service.SaveDetailText(detailId, detailTitleInput.Text, notesInput.Text, stepEditors.ToDictionary(p => p.Key,p => p.Value.Text), removeStepId); detailDirty = false; detailMessage.Text = ""; RenderTasks(); return true;
+                var current=service.State.Tasks.Single(t=>t.Id==detailId);var baseline=detailBaseline ?? current;
+                bool titleEdited=detailTitleInput.Text.Trim()!=baseline.Text,notesEdited=notesInput.Text!=baseline.Notes;
+                var edits=new Dictionary<string,string>();
+                foreach(var pair in stepEditors)
+                {
+                    var old=baseline.Steps.FirstOrDefault(s=>s.Id==pair.Key);var saved=current.Steps.FirstOrDefault(s=>s.Id==pair.Key);
+                    if(saved!=null && (old==null || pair.Value.Text.Trim()!=old.Text)) edits.Add(pair.Key,pair.Value.Text);
+                }
+                service.SaveDetailText(detailId,titleEdited ? detailTitleInput.Text : current.Text,notesEdited ? notesInput.Text : current.Notes,edits,removeStepId);
+                current=service.State.Tasks.Single(t=>t.Id==detailId);
+                // Only edited fields overwrite shared data. Synchronize untouched
+                // editor fields without rebuilding controls or moving their caret.
+                buildingDetails=true;
+                try
+                {
+                    if(!titleEdited) SyncSharedInput(detailTitleInput,current.Text);
+                    if(!notesEdited) SyncSharedInput(notesInput,current.Notes);
+                    foreach(var pair in stepEditors) {var saved=current.Steps.FirstOrDefault(s=>s.Id==pair.Key);if(saved!=null && !edits.ContainsKey(pair.Key)) SyncSharedInput(pair.Value,saved.Text);}
+                }
+                finally {buildingDetails=false;}
+                detailBaseline=current;detailDirty=false;detailSnapshot=DetailSnapshot(current);detailMessage.Text="";RenderTasks();return true;
             }
             catch (Exception ex) { detailMessage.Text = ex.Message; if (showError) MessageBox.Show(ex.Message, "尚未保存"); return false; }
+        }
+        static void SyncSharedInput(TextBox input,string value)
+        {
+            if(input.Text==value) return;int start=input.SelectionStart,length=input.SelectionLength;
+            input.Text=value;input.SelectionStart=Math.Min(start,input.TextLength);input.SelectionLength=Math.Min(length,input.TextLength-input.SelectionStart);
         }
         void DraftChanged()
         { if (buildingDetails) return; detailDirty = true; detailSaveTimer.Stop(); detailSaveTimer.Start(); }
@@ -136,6 +174,7 @@ namespace DesktopTodo
                 detailList.AddItem(BuildTaskDetail(task)); detailList.AddItem(BuildTaskListCard(task)); detailList.AddItem(BuildScheduleCard(task)); detailList.AddItem(BuildNotesCard(task));
                 DateTimeOffset created; detailCreated.Text = DateTimeOffset.TryParse(task.CreatedUtc, out created) ? "创建于 " + created.ToLocalTime().ToString("yyyy年M月d日H点mm分") : "创建时间未知";
                 detailMessage.Text = ""; detailDirty = false; LayoutDetails();
+                detailSnapshot=DetailSnapshot(task);detailBaseline=task;
             }
             finally { detailList.EndUpdate(); buildingDetails = false; detailList.LayoutItems(); }
         }
@@ -210,15 +249,15 @@ namespace DesktopTodo
         {
             string id = task.Id; var card = new DetailCard { Name = "schedule-detail" };
             string reminderText = ReminderCaption(task);
-            string dueText = task.DueDate == null ? "▦　添加截止日期" : "▦　截止日期\n　　" + DateTime.ParseExact(task.DueDate, "yyyy-MM-dd", CultureInfo.InvariantCulture).ToString("yyyy年M月d日");
-            var remind = new FlatButton(reminderText, "设置提醒") { AlignLeft = true, BackColor = Color.White, ForeColor = task.ReminderUtc == null ? colors.Muted : colors.Accent, Font = DetailFont(10F) };
+            string dueText = task.DueDate == null ? "添加截止日期" : DueCaption(task.DueDate);
+            var remind = new ScheduleActionButton(reminderText, "设置提醒",true) { BackColor = Color.White, ForeColor = task.ReminderUtc == null ? colors.Muted : colors.Accent, Font = DetailFont(10F) };
             activeReminderButton = remind;
-            var due = new FlatButton(dueText, "设置截止日期") { AlignLeft = true, BackColor = Color.White, ForeColor = task.DueDate == null ? colors.Muted : colors.Accent, Font = DetailFont(10F) };
+            var due = new ScheduleActionButton(dueText, "设置截止日期",false) { BackColor = Color.White, ForeColor = task.DueDate == null ? colors.Muted : colors.Accent, Font = DetailFont(10F) };
             var line = new Panel { BackColor = colors.Line };
             remind.Click += delegate { if (!SaveDetailDraft()) return; var current = service.State.Tasks.Single(t => t.Id == id); using (var dialog = new ScheduleDialog(true, current.ReminderUtc, current.ReminderCountdownMinutes)) if (ShowUtilityDialog(dialog) == DialogResult.OK) DetailChange(delegate { if (dialog.UsesCountdown) service.SetCountdown(id, dialog.DurationAmount, dialog.DurationHours, dialog.CountdownStartedAt); else service.SetReminder(id, dialog.Selected); }); };
             due.Click += delegate { if (!SaveDetailDraft()) return; var current = service.State.Tasks.Single(t => t.Id == id); using (var dialog = new ScheduleDialog(false, current.DueDate)) if (ShowUtilityDialog(dialog) == DialogResult.OK) DetailChange(delegate { service.SetDueDate(id, dialog.Selected.HasValue ? (DateTime?)dialog.Selected.Value.LocalDateTime.Date : null); }); };
             card.Controls.AddRange(new Control[] { remind, line, due });
-            card.Arrange = delegate(int width) { int rh = D(65); remind.SetBounds(D(8), D(6), width - D(16), rh); line.SetBounds(D(16), D(6) + rh, width - D(32), 1); due.SetBounds(D(8), D(8) + rh, width - D(16), rh); card.Height = 2 * rh + D(15); };
+            card.Arrange = delegate(int width) { int rh = D(43); remind.SetBounds(D(8), D(4), width - D(16), rh); line.SetBounds(D(16), D(4) + rh, width - D(32), 1); due.SetBounds(D(8), D(6) + rh, width - D(16), rh); card.Height = 2 * rh + D(10); };
             return card;
         }
         DetailCard BuildNotesCard(Todo task)
@@ -240,7 +279,8 @@ namespace DesktopTodo
         }
         void ConfigureReminders()
         {
-            reminderTimer.Interval = 1000; reminderTimer.Tick += delegate { PollReminders(); UpdateCountdownCaption(); };
+            reminderTimer.Interval = 1000; reminderTimer.Tick += delegate
+            { if(application==null) PollReminders(); UpdateCountdownCaption();if(metadataDay!=DateTime.Today) {metadataDay=DateTime.Today;subtitle.Text=DateTime.Now.ToString("M 月 d 日  dddd",new CultureInfo("zh-CN"));RenderTasks();} };
             if (diagnosticPath == null && uiTestDirectory == null) reminderTimer.Start();
         }
         void InitializeNotifications()
@@ -284,15 +324,16 @@ namespace DesktopTodo
         void SendTestNotification()
         {
             if (diagnosticPath != null || uiTestDirectory != null) throw new InvalidOperationException("测试模式不会发送真实系统通知。");
+            if(application!=null) { application.SendTestNotification(); return; }
             InitializeNotifications();
             if (notifications == null) throw new InvalidOperationException("系统通知初始化失败，请查看清单底部提示。");
             notifications.SendTest();
         }
         string ReminderCaption(Todo task)
         {
-            if (task.ReminderUtc == null) return "◷　提醒我";
+            if (task.ReminderUtc == null) return "提醒我";
             DateTimeOffset target = DateTimeOffset.Parse(task.ReminderUtc);
-            if (!task.ReminderCountdownMinutes.HasValue) return "◷　提醒我\n　　" + target.ToLocalTime().ToString("yyyy年M月d日 HH:mm");
+            if (!task.ReminderCountdownMinutes.HasValue) return TaskMetadataPresentation.ReminderText(target,DateTimeOffset.Now,TimeZoneInfo.Local)+(target.LocalDateTime.Date==DateTime.Today ? " 提醒" : " "+target.ToLocalTime().ToString("HH:mm"));
             string status;
             if (task.Done || task.Deleted) status = task.Done ? "已完成，不发送提醒" : "已删除，不发送提醒";
             else if (task.ReminderDeliveredUtc != null) status = "已提醒";
@@ -303,8 +344,10 @@ namespace DesktopTodo
                 else if (remaining.TotalSeconds < 60) status = "剩余 " + Math.Ceiling(remaining.TotalSeconds) + " 秒";
                 else { int minutes = (int)Math.Ceiling(remaining.TotalMinutes); status = minutes >= 60 ? "剩余 " + minutes / 60 + " 小时 " + minutes % 60 + " 分钟" : "剩余 " + minutes + " 分钟"; }
             }
-            return "◷　倒计时提醒\n　　" + status + "（" + target.ToLocalTime().ToString("HH:mm") + "）";
+            return "倒计时 · " + status;
         }
+        static string DueCaption(string value)
+        {var date=DateTime.ParseExact(value,"yyyy-MM-dd",CultureInfo.InvariantCulture);return date.ToString("M月d日，",CultureInfo.InvariantCulture)+new[]{"周日","周一","周二","周三","周四","周五","周六"}[(int)date.DayOfWeek]+" 到期";}
         void UpdateCountdownCaption()
         {
             if (!detailRoot.Visible || detailId == null || activeReminderButton == null || activeReminderButton.IsDisposed) return;
@@ -503,7 +546,7 @@ namespace DesktopTodo
                         var dateField = DialogControls(absoluteEditor).OfType<DialogDateField>().Single(); dateField.PerformClick();
                         check(dateField.ActivePopup != null && dateField.ActivePopup.Visible && absoluteEditor.Visible, "modern date field opens a calendar without closing the reminder editor");
                         var calendarHost = dateField.ActivePopup.Items.OfType<ToolStripControlHost>().Single();
-                        check(((MonthCalendar)calendarHost.Control).SelectionStart.Date == expectedReminder.Date, "calendar starts on the displayed reminder date");
+                        check(((ModernCalendarPanel)calendarHost.Control).Value.Date == expectedReminder.Date, "calendar starts on the displayed reminder date");
                         using(var bitmap=new Bitmap(dateField.ActivePopup.Width,dateField.ActivePopup.Height)) { dateField.ActivePopup.DrawToBitmap(bitmap,dateField.ActivePopup.ClientRectangle); bitmap.Save(Path.Combine(uiTestDirectory,"calendar-popup.png")); }
                         dateField.ActivePopup.Close();
                         absoluteEditor.Refresh(); SaveDialogPreview(absoluteEditor, "absolute-dialog.png"); absoluteEditor.ConfirmButton.PerformClick();
@@ -604,6 +647,10 @@ namespace DesktopTodo
                 service.Settings(s => s.GeometryLocked = false); UpdateGeometryPin();
                 RenderTasks(); SavePreview(Path.Combine(uiTestDirectory, "aligned-list.png"));
                 RunListUiTests(check);
+                RunPolishUiTests(check);
+                RunReorderUiTests(check);
+                RunNoteWheelUiTests(check);
+                RunWindowFeatureUiTests(check);
                 results.Add("PASS: isolated render checks complete; no desktop input automation");
             }
             catch (Exception ex) { results.Add("FAIL: " + ex); Environment.ExitCode = 1; }

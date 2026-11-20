@@ -8,7 +8,7 @@ using System.Windows.Forms;
 
 namespace DesktopTodo
 {
-    public class TodoList { public string Id { get; set; } public string Name { get; set; } public bool CompletedExpanded { get; set; } }
+    public class TodoList { public string Id { get; set; } public string Name { get; set; } public bool CompletedExpanded { get; set; } public List<string> TaskOrder {get;set;} }
     static class ListSchema
     {
         public const string DefaultId="today";
@@ -23,6 +23,7 @@ namespace DesktopTodo
             var ids=new HashSet<string>(); var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach(var list in state.Lists)
                 if(list==null || string.IsNullOrWhiteSpace(list.Id) || !ids.Add(list.Id) || string.IsNullOrWhiteSpace(list.Name) || list.Name.Length>40 || list.Name.Any(char.IsControl) || !names.Add(list.Name.Trim())) throw new InvalidDataException("列表名称或标识无效。");
+            if(state.Lists.Any(l=>l.TaskOrder!=null && (l.TaskOrder.Any(string.IsNullOrEmpty) || l.TaskOrder.Distinct().Count()!=l.TaskOrder.Count))) throw new InvalidDataException("列表排序信息无效。");
             if(state.Tasks.Any(t => t!=null && !ids.Contains(t.ListId))) throw new InvalidDataException("任务所属列表不存在，文件已保留。");
             if(!ids.Contains(state.SelectedListId)) state.SelectedListId=state.Lists[0].Id;
         }
@@ -56,13 +57,31 @@ namespace DesktopTodo
             if(!State.Lists.Any(l => l.Id==targetId)) throw new ArgumentException("目标列表已不存在。");
             var task=State.Tasks.Single(t => t.Id==taskId);
             if(task.ListId==targetId) { if(selectTarget) SelectList(targetId); return; }
-            Change(s => { s.Tasks.Single(t => t.Id==taskId).ListId=targetId; if(selectTarget) s.SelectedListId=targetId; });
+            Change(s => {var source=s.Lists.Single(l=>l.Id==task.ListId);if(source.TaskOrder!=null) source.TaskOrder.Remove(taskId);var target=s.Lists.Single(l=>l.Id==targetId);if(target.TaskOrder!=null) {target.TaskOrder.Remove(taskId);target.TaskOrder.Add(taskId);}s.Tasks.Single(t => t.Id==taskId).ListId=targetId; if(selectTarget) s.SelectedListId=targetId; });
         }
         public void DeleteList(string id,string targetId)
         {
             if(State.Lists.Count<=1) throw new ArgumentException("至少需要保留一个列表。");
             if(id==targetId || !State.Lists.Any(l => l.Id==id) || !State.Lists.Any(l => l.Id==targetId)) throw new ArgumentException("请选择其他列表接收任务。");
-            Change(s => { foreach(var task in s.Tasks.Where(t => t.ListId==id)) task.ListId=targetId; s.Lists.RemoveAll(l => l.Id==id); if(s.SelectedListId==id) s.SelectedListId=targetId; });
+            var incoming=OrderedTasks(id,false).Concat(OrderedTasks(id,true)).Select(t=>t.Id).ToList();
+            Change(s => {var target=s.Lists.Single(l=>l.Id==targetId);if(target.TaskOrder!=null) target.TaskOrder.AddRange(incoming.Where(t=>!target.TaskOrder.Contains(t)));foreach(var task in s.Tasks.Where(t => t.ListId==id)) task.ListId=targetId; s.Lists.RemoveAll(l => l.Id==id); if(s.SelectedListId==id) s.SelectedListId=targetId; });
+        }
+        public List<Todo> OrderedTasks(string listId,bool done)
+        {
+            var list=State.Lists.Single(l=>l.Id==listId);var tasks=State.Tasks.Where(t=>t.ListId==listId && t.Done==done);
+            if(list.TaskOrder==null) return (done ? tasks.OrderByDescending(t=>t.CompletedUtc??t.CreatedUtc) : tasks.OrderByDescending(t=>t.Important).ThenBy(t=>t.CreatedUtc)).ToList();
+            var ranks=list.TaskOrder.Select((id,index)=>new{id,index}).GroupBy(p=>p.id).ToDictionary(g=>g.Key,g=>g.First().index);
+            return tasks.OrderBy(t=>ranks.ContainsKey(t.Id) ? ranks[t.Id] : int.MaxValue).ThenBy(t=>t.CreatedUtc).ToList();
+        }
+        public void ReorderTask(string taskId,string beforeId)
+        {
+            var task=State.Tasks.Single(t=>t.Id==taskId);var group=OrderedTasks(task.ListId,task.Done).Select(t=>t.Id).ToList();
+            if(beforeId==taskId) return;
+            if(beforeId!=null && !group.Contains(beforeId)) throw new ArgumentException("只能在同一列表和完成状态内排序。");
+            var reordered=group.ToList();reordered.Remove(taskId);reordered.Insert(beforeId==null ? reordered.Count : reordered.IndexOf(beforeId),taskId);
+            if(group.SequenceEqual(reordered)) return;
+            var other=OrderedTasks(task.ListId,!task.Done).Select(t=>t.Id).ToList();
+            Change(s=>s.Lists.Single(l=>l.Id==task.ListId).TaskOrder=task.Done ? other.Concat(reordered).ToList() : reordered.Concat(other).ToList());
         }
     }
     class ListTitleButton : FlatButton
@@ -141,7 +160,7 @@ namespace DesktopTodo
         void SwitchList(string id)
         {
             if(!SaveDetailDraft() || !CloseDetail()) return;
-            try { service.SelectList(id); message=null; RenderTasks(); } catch(Exception ex) { message=ex.Message; RenderTasks(); }
+            try { SelectCurrentList(id); message=null; RenderTasks(); } catch(Exception ex) { message=ex.Message; RenderTasks(); }
         }
         ModernMenu BuildListMenu()
         {
@@ -149,7 +168,7 @@ namespace DesktopTodo
             foreach(var category in service.State.Lists)
             {
                 string id=category.Id; int count=service.State.Tasks.Count(t => t.ListId==id && !t.Done && !t.Deleted);
-                m.AddCommand(category.Name,id==service.State.SelectedListId ? MenuGlyph.Complete : MenuGlyph.List,delegate { SwitchList(id); },count.ToString());
+                m.AddCommand(category.Name,id==CurrentListId ? MenuGlyph.Complete : MenuGlyph.List,delegate { SwitchList(id); },count.ToString());
             }
             m.AddDivider(); m.AddCommand("新建列表",MenuGlyph.Plus,delegate { CreateListFromUi(); });
             m.AddCommand("重命名当前列表",MenuGlyph.Edit,delegate { RenameCurrentList(); });
@@ -160,38 +179,41 @@ namespace DesktopTodo
         {
             if(!SaveDetailDraft()) return;
             using(var dialog=new ListNameDialog("新建列表","",name => service.ValidateListName(name)))
-                if(ShowUtilityDialog(dialog)==DialogResult.OK) { if(Run(delegate { service.CreateList(dialog.SelectedName); },"已创建列表")) RenderTasks(); }
+                if(ShowUtilityDialog(dialog)==DialogResult.OK) { string id=null;if(Run(delegate { id=service.CreateList(dialog.SelectedName); },"已创建列表")) {SelectCurrentList(id);RenderTasks();} }
         }
         void RenameCurrentList()
         {
-            if(!SaveDetailDraft()) return; string id=service.State.SelectedListId;
+            if(!SaveDetailDraft()) return; string id=CurrentListId;
             using(var dialog=new ListNameDialog("重命名列表",service.State.Lists.Single(l => l.Id==id).Name,name => service.ValidateListName(name,id)))
                 if(ShowUtilityDialog(dialog)==DialogResult.OK) Run(delegate { service.RenameList(id,dialog.SelectedName); },"列表已重命名");
         }
         void DeleteCurrentList()
         {
             if(!SaveDetailDraft() || service.State.Lists.Count<2) return;
-            string id=service.State.SelectedListId; var current=service.State.Lists.Single(l => l.Id==id); int count=service.State.Tasks.Count(t => t.ListId==id);
-            using(var dialog=new ListPickerDialog("合并并删除列表",service.State.Lists.Where(l => l.Id!=id).ToList(),null,"“"+current.Name+"”的 "+count+" 项任务将移到所选列表，含已完成和回收站任务。","合并并删除"))
+            string id=CurrentListId; var current=service.State.Lists.Single(l => l.Id==id); int count=service.State.Tasks.Count(t => t.ListId==id);
+            using(var dialog=new ListPickerDialog("合并并删除列表",service.State.Lists.Where(l => l.Id!=id).ToList(),null,"“"+current.Name+"”的 "+count+" 项任务将移到所选列表，含已完成任务。","合并并删除"))
                 if(ShowUtilityDialog(dialog)==DialogResult.OK) { if(Run(delegate { service.DeleteList(id,dialog.SelectedId); },"列表已合并，任务已保留")) RenderTasks(); }
-        }
-        void MoveTaskToList(string id)
-        {
-            if(!SaveDetailDraft()) return; var task=service.State.Tasks.Single(t => t.Id==id);
-            using(var dialog=new ListPickerDialog("移动到列表",service.State.Lists,task.ListId,"当前列表："+service.State.Lists.Single(l => l.Id==task.ListId).Name+"。请选择目标列表。","移动"))
-                if(ShowUtilityDialog(dialog)==DialogResult.OK) CommitTaskMove(id,dialog.SelectedId);
         }
         void CommitTaskMove(string id,string targetId)
         {
             if(!SaveDetailDraft()) return;
             bool inDetail=detailRoot.Visible && detailId==id;
-            if(Run(delegate { service.MoveTask(id,targetId,inDetail); },"已移至“"+service.State.Lists.Single(l => l.Id==targetId).Name+"”") && inDetail) RefreshDetails();
+            if(Run(delegate { service.MoveTask(id,targetId,inDetail); },"已移至“"+service.State.Lists.Single(l => l.Id==targetId).Name+"”") && inDetail) {SelectCurrentList(targetId);RefreshDetails();}
         }
+        ModernMenu detailListPopup;
         DetailCard BuildTaskListCard(Todo task)
         {
             string id=task.Id; var card=new DetailCard {Name="list-detail",BackColor=Color.White};
             var change=new DialogButton("列表　"+service.State.Lists.Single(l => l.Id==task.ListId).Name,DialogButtonKind.Quiet) {AlignTextLeft=true,ChevronIcon=true,AccessibleName="更改任务所属列表",Font=DetailFont(10F)};
-            change.Click+=delegate { MoveTaskToList(id); }; card.Controls.Add(change);
+            change.Click+=delegate
+            {
+                if(!SaveDetailDraft()) return;
+                if(detailListPopup!=null) {detailListPopup.Close();return;}
+                var popup=NewMenu();detailListPopup=popup;popup.Closed+=delegate {detailListPopup=null;};
+                foreach(var category in service.State.Lists)
+                {string target=category.Id;var item=popup.AddCommand(category.Name,target==service.State.Tasks.Single(t=>t.Id==id).ListId ? MenuGlyph.Complete : MenuGlyph.List,delegate {popup.Close();CommitTaskMove(id,target);});item.AccessibleName="移动到“"+category.Name+"”";}
+                popup.Show(change,new Point(0,change.Height+D(4)));
+            }; card.Controls.Add(change);
             card.Arrange=width => { change.SetBounds(D(8),D(5),width-D(16),D(40)); card.Height=D(50); }; return card;
         }
     }

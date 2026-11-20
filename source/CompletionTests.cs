@@ -45,7 +45,7 @@ namespace DesktopTodo
             {
                 timer.Tick+=delegate
                 {
-                    var dialog=Application.OpenForms.OfType<DeleteTaskDialog>().FirstOrDefault(); if(dialog==null) return;
+                    var dialog=Application.OpenForms.OfType<DeleteTaskDialog>().FirstOrDefault(); if(dialog==null || !dialog.HasBeenShown) return;
                     timer.Stop(); seen=true; inspect(dialog);
                 };
                 timer.Start(); try {launch();} finally {timer.Stop();}

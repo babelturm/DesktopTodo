@@ -26,7 +26,7 @@ namespace DesktopTodo
             var font = Owner == null ? SystemFonts.MenuFont : Owner.Font;
             int textWidth = TextRenderer.MeasureText(Text, font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
             int shortcutWidth = string.IsNullOrEmpty(ShortcutKeyDisplayString) ? 0 : TextRenderer.MeasureText(ShortcutKeyDisplayString, font, Size.Empty, TextFormatFlags.NoPadding).Width + D(34);
-            return new Size(Math.Max(D(232), textWidth + shortcutWidth + D(72)), D(38));
+            return new Size(Math.Max(D(232), textWidth + shortcutWidth + D(72)+(HasDropDownItems ? D(20) : 0)), D(38));
         }
         int D(int value) { return (int)Math.Round(value * scale); }
     }
@@ -61,7 +61,8 @@ namespace DesktopTodo
                 var preferred = item.GetPreferredSize(Size.Empty);
                 width = Math.Max(width, preferred.Width); height += preferred.Height + item.Margin.Vertical;
             }
-            var area=(SourceControl==null ? Screen.PrimaryScreen : Screen.FromControl(SourceControl)).WorkingArea;
+            var screen=SourceControl!=null ? Screen.FromControl(SourceControl) : OwnerItem!=null && OwnerItem.Owner!=null ? Screen.FromPoint(OwnerItem.Owner.PointToScreen(OwnerItem.Bounds.Location)) : Screen.PrimaryScreen;
+            var area=screen.WorkingArea;
             int maxWidth=Math.Max(1,area.Width-D(24)), maxHeight=Math.Max(1,area.Height-D(24));
             MaximumSize=new Size(maxWidth,maxHeight);
             MinimumSize = new Size(Math.Min(width + Padding.Horizontal,maxWidth),Math.Min(height,maxHeight));
@@ -72,6 +73,8 @@ namespace DesktopTodo
             var item = new ModernMenuItem(text, glyph, action, scale, shortcut, destructive); Items.Add(item); return item;
         }
         public void AddDivider() { Items.Add(new ModernMenuSeparator(scale)); }
+        public ModernMenu AddSubmenu(string text,MenuGlyph glyph)
+        {var item=AddCommand(text,glyph,null);var submenu=new ModernMenu(scale);item.DropDown=submenu;return submenu;}
         internal bool DispatchCommandKey(Keys keyData)
         {
             if (!Visible || keyData != Keys.Delete || DeleteCommand == null || !DeleteCommand.Enabled) return false;
@@ -124,7 +127,7 @@ namespace DesktopTodo
             Color color = !item.Enabled ? Disabled : item.Destructive ? Danger : Text;
             var font = e.TextFont;
             int shortcutWidth = string.IsNullOrEmpty(item.ShortcutKeyDisplayString) ? 0 : TextRenderer.MeasureText(e.Graphics, item.ShortcutKeyDisplayString, font, Size.Empty, TextFormatFlags.NoPadding).Width;
-            var rect = new Rectangle(D(40), 0, Math.Max(1, item.Width - D(54) - (shortcutWidth == 0 ? 0 : shortcutWidth + D(24))), item.Height);
+            var rect = new Rectangle(D(40), 0, Math.Max(1, item.Width - D(54) - (item.HasDropDownItems ? D(20) : 0) - (shortcutWidth == 0 ? 0 : shortcutWidth + D(24))), item.Height);
             TextRenderer.DrawText(e.Graphics, item.Text, font, rect, color, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             if (shortcutWidth > 0)
                 TextRenderer.DrawText(e.Graphics, item.ShortcutKeyDisplayString, font, new Rectangle(item.Width - D(12) - shortcutWidth, 0, shortcutWidth, item.Height), item.Enabled ? Muted : Disabled,
@@ -132,6 +135,11 @@ namespace DesktopTodo
         }
         protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
         { using (var pen = new Pen(Color.FromArgb(228, 228, 228))) e.Graphics.DrawLine(pen, D(8), e.Item.Height / 2, e.Item.Width - D(8), e.Item.Height / 2); }
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            float x=e.Item.Width-D(17),y=e.Item.Height/2F,sign=e.Direction==ArrowDirection.Left ? -1 : 1;
+            e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;using(var pen=new Pen(e.Item.Enabled ? Muted : Disabled,Math.Max(1,scale))) e.Graphics.DrawLines(pen,new[]{new PointF(x-sign*D(3),y-D(4)),new PointF(x+sign*D(1),y),new PointF(x-sign*D(3),y+D(4))});
+        }
         static void DrawGlyph(Graphics graphics, Rectangle bounds, MenuGlyph glyph, Color color, bool active)
         {
             var state = graphics.Save(); graphics.TranslateTransform(bounds.X, bounds.Y); graphics.ScaleTransform(bounds.Width / 20F, bounds.Height / 20F);

@@ -68,7 +68,7 @@ namespace DesktopTodo
             float scale = g.DpiX / 96F; g.SmoothingMode = SmoothingMode.AntiAlias;
             bool primary = Kind == DialogButtonKind.Primary || Kind == DialogButtonKind.Danger, quiet = Kind == DialogButtonKind.Quiet || Kind == DialogButtonKind.Close;
             Color fill = primary ? Color.FromArgb(0, 95, 184) : quiet ? (Parent == null ? Color.FromArgb(243,243,243) : Parent.BackColor) : Color.White;
-            Color text = primary ? Color.White : Color.FromArgb(32,32,32);
+            Color text = primary ? Color.White : ForeColor;
             if (hover && Enabled) fill = primary ? Color.FromArgb(0, 84, 166) : Color.FromArgb(233,233,233);
             if (pressed && Enabled) fill = primary ? Color.FromArgb(0, 72, 148) : Color.FromArgb(222,222,222);
             if (Kind == DialogButtonKind.Danger) fill = pressed ? Color.FromArgb(175,25,33) : hover ? Color.FromArgb(199,30,39) : Color.FromArgb(218,38,47);
@@ -107,6 +107,8 @@ namespace DesktopTodo
     }
     class ModernDialog : FloatingDialog
     {
+        internal bool HasBeenShown {get;private set;}
+        protected override void OnShown(EventArgs e) {HasBeenShown=true;base.OnShown(e);}
         protected readonly Panel Body = new Panel { AutoScroll = true }, Footer = new Panel();
         readonly Panel header = new Panel();
         readonly Label heading = new Label();
@@ -171,9 +173,10 @@ namespace DesktopTodo
     }
     class DialogTextField : Panel
     {
-        public readonly TextBox Editor = new TextBox();
-        public DialogTextField(float scale)
+        public readonly TextBox Editor;
+        public DialogTextField(float scale,TextBox editor=null)
         {
+            Editor=editor ?? new TextBox();
             BackColor=Color.White; SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw,true);
             Editor.BorderStyle=BorderStyle.None; Editor.BackColor=BackColor; Editor.AccessibleName="提醒时间"; Controls.Add(Editor);
             Editor.GotFocus+=delegate { Invalidate(); }; Editor.LostFocus+=delegate { Invalidate(); };
@@ -207,6 +210,9 @@ namespace DesktopTodo
         DateTime value=DateTime.Today;
         readonly float scale;
         public event EventHandler ValueChanged;
+        public event EventHandler SelectionCommitted;
+        public bool IncludeTime;
+        public TimeSpan TimeValue {get;set;}
         internal ModernMenu ActivePopup { get; private set; }
         public DateTime Value { get { return value; } set { bool changed=this.value!=value.Date; this.value=value.Date; Text=this.value.ToString("yyyy年M月d日"); if(changed && ValueChanged!=null) ValueChanged(this,EventArgs.Empty); } }
         public DialogDateField(float scale) : base("") { this.scale=scale; CalendarIcon=true; Value=DateTime.Today; AccessibleName="提醒日期"; }
@@ -215,12 +221,13 @@ namespace DesktopTodo
             if(!CanActivate) return;
             base.OnClick(e);
             if(ActivePopup!=null) { ActivePopup.Close(); return; }
-            var calendar=new MonthCalendar {MaxSelectionCount=1,ShowTodayCircle=false,SelectionStart=Value,Font=Font};
+            var calendar=new ModernCalendarPanel(scale,Value,IncludeTime,TimeValue);
             var host=new ToolStripControlHost(calendar) {Margin=Padding.Empty,Padding=Padding.Empty};
             var popup=new ModernMenu(scale); ActivePopup=popup; popup.Items.Add(host);
-            calendar.DateSelected+=delegate { Value=calendar.SelectionStart; popup.Close(); };
+            calendar.Committed+=delegate {Value=calendar.Value;TimeValue=calendar.Time;if(SelectionCommitted!=null) SelectionCommitted(this,EventArgs.Empty);popup.Close();};
+            calendar.Cancelled+=delegate {popup.Close();};
             popup.Closed+=delegate { ActivePopup=null; DialogPopupLifetime.DisposeLater(this,popup); };
-            popup.Show(this,new Point(0,Height+(int)(4*scale))); calendar.Focus();
+            popup.Show(this,new Point(0,Height+(int)(4*scale))); calendar.FocusSelected();
         }
     }
     class DialogUnitField : DialogButton
@@ -321,7 +328,7 @@ namespace DesktopTodo
             string[] shortcuts={"Enter","Ctrl + N","Ctrl + Z","Esc","Delete"}, descriptions={"添加任务或步骤","返回列表并输入新任务","撤销操作（不含永久删除）","返回列表 / 取消弹窗","任务菜单内：请求删除"};
             for(int i=0;i<shortcuts.Length;i++) { int y=45+i*27; var keycap=new DialogCard {BackColor=Color.FromArgb(246,246,246)}; Place(keys,keycap,16,y,78,23); var key=LabelAt(keycap,shortcuts[i],0,0,78,23,8.5F); key.TextAlign=ContentAlignment.MiddleCenter; LabelAt(keys,descriptions[i],108,y,cw-124,23,8.5F,false,Muted); }
             Body.AutoScrollMinSize=new Size(0,D(508));
-            LabelAt(Footer,"桌面待办 2.0.5 · 本地保存",24,26,250,24,8.5F,false,Muted);
+            LabelAt(Footer,"桌面待办 2.2.5 · 本地保存",24,26,250,24,8.5F,false,Muted);
             var done=new DialogButton("完成",DialogButtonKind.Primary) {DialogResult=DialogResult.OK}; Place(Footer,done,(int)(ClientSize.Width/UiScale)-114,20,90,36); AcceptButton=CancelButton=done;
         }
     }
@@ -350,8 +357,10 @@ namespace DesktopTodo
             Place(modes,absolute,3,3,(cw-8)/2,34); Place(modes,CountdownChoice,(cw-8)/2+5,3,(cw-8)/2,34); absolute.Checked=true;
             var absoluteCard=Card(reminder ? 52 : 0,reminder ? 208 : 116);
             LabelAt(absoluteCard,reminder ? "指定日期和时间" : "选择截止日期",16,12,cw-32,28,10,true);
-            date=new DialogDateField(UiScale); date.AccessibleName=reminder ? "提醒日期" : "截止日期";
-            time=new DialogTextField(UiScale); time.Editor.MaxLength=5;
+            date=new DialogDateField(UiScale){IncludeTime=reminder}; date.AccessibleName=reminder ? "提醒日期" : "截止日期";
+            time=new DialogTextField(UiScale,new WheelTimeInput()); time.Editor.MaxLength=5;
+            date.SelectionCommitted+=delegate {if(reminder) time.Editor.Text=date.TimeValue.ToString(@"hh\:mm");};
+            time.Editor.TextChanged+=delegate {DateTime parsed;if(DateTime.TryParseExact(time.Editor.Text,new[]{"H:mm","HH:mm"},CultureInfo.InvariantCulture,DateTimeStyles.None,out parsed)) date.TimeValue=parsed.TimeOfDay;};
             if(reminder)
             {
                 LabelAt(absoluteCard,"在指定时刻发送系统通知",16,43,cw-32,23,8.5F,false,Muted);

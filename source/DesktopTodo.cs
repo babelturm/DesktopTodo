@@ -16,8 +16,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("桌面待办 DesktopTodo")]
 [assembly: AssemblyDescription("本地保存的 Windows 桌面层待办清单")]
 [assembly: AssemblyProduct("DesktopTodo")]
-[assembly: AssemblyVersion("2.0.5.0")]
-[assembly: AssemblyFileVersion("2.0.5.0")]
+[assembly: AssemblyVersion("2.2.5.0")]
+[assembly: AssemblyFileVersion("2.2.5.0")]
 
 namespace DesktopTodo
 {
@@ -33,6 +33,7 @@ namespace DesktopTodo
         public string Text { get; set; }
         public bool Done { get; set; }
         public bool Important { get; set; }
+        public bool StepsExpanded { get; set; }
         public string ListId { get; set; }
         public bool Deleted { get; set; }
         public string CreatedUtc { get; set; }
@@ -164,13 +165,15 @@ namespace DesktopTodo
         readonly Stack<AppState> undo = new Stack<AppState>();
         public AppState State { get; private set; }
         public bool CanUndo { get { return undo.Count > 0; } }
+        public event EventHandler Changed;
+        void NotifyChanged() {var handler=Changed;if(handler!=null) handler(this,EventArgs.Empty);}
         public TaskService(Store store) { this.store = store; State = store.Load(); }
         public void Change(Action<AppState> change)
         {
             var next = Store.Clone(State);
             change(next);
             store.Save(next); // Commit before exposing any changes to the UI.
-            undo.Push(State); State = next;
+            undo.Push(State); State = next; NotifyChanged();
         }
         public void Undo()
         {
@@ -182,20 +185,24 @@ namespace DesktopTodo
             foreach (var task in next.Tasks)
             {
                 var current = State.Tasks.FirstOrDefault(t => t.Id == task.Id);
+                if(current!=null) task.StepsExpanded=current.StepsExpanded;
                 if (current != null && task.ReminderUtc == current.ReminderUtc && current.ReminderDeliveredUtc != null) task.ReminderDeliveredUtc = current.ReminderDeliveredUtc;
             }
-            store.Save(next); undo.Pop(); State = next;
+            store.Save(next); undo.Pop(); State = next; NotifyChanged();
         }
         public void Settings(Action<AppState> update)
         {
-            var next = Store.Clone(State); update(next); store.Save(next); State = next;
+            var next = Store.Clone(State); update(next); store.Save(next); State = next; NotifyChanged();
         }
         public void Add(string text)
+        { AddToList(text,State.SelectedListId); }
+        public void AddToList(string text,string listId)
         {
+            if(!State.Lists.Any(l=>l.Id==listId)) throw new ArgumentException("列表已不存在。");
             text = text.Trim();
             if (text.Length == 0) return;
             if (text.Length > 2000) throw new ArgumentException("每条任务最多 2000 个字符。");
-            Change(s => s.Tasks.Add(new Todo { Id = Guid.NewGuid().ToString("N"), Text = text, ListId = s.SelectedListId, CreatedUtc = DateTime.UtcNow.ToString("o") }));
+            Change(s => s.Tasks.Add(new Todo { Id = Guid.NewGuid().ToString("N"), Text = text, ListId = listId, CreatedUtc = DateTime.UtcNow.ToString("o") }));
         }
         public void Toggle(string id)
         {
@@ -208,7 +215,7 @@ namespace DesktopTodo
             store.Save(next);
             // A confirmed permanent deletion must not reappear through an older undo snapshot.
             foreach (var snapshot in undo) snapshot.Tasks.RemoveAll(t => t.Id == id);
-            State = next;
+            State = next; NotifyChanged();
         }
         public void AddStep(string id, string text)
         {
@@ -388,18 +395,21 @@ namespace DesktopTodo
     // The scroll rail is outside card bounds, with a small gap between card and thumb.
     class TaskListPanel : SmoothPanel
     {
-        int offset, contentHeight;
+        protected override CreateParams CreateParams {get {var cp=base.CreateParams;cp.ExStyle|=0x02000000;return cp;}}
+        int offset, contentHeight, wheelRemainder;
         bool layingOut, draggingScroll;
         int updateDepth;
         bool redrawSuspended;
         public Action<Control, int> SizeItem;
+        public int LayoutPasses {get;private set;}
         public bool HasOverflow { get { return contentHeight > ClientSize.Height; } }
         public int RailLeft { get { return overlay.Left; } }
         int MaxOffset { get { return Math.Max(0, contentHeight - ClientSize.Height); } }
         readonly ScrollOverlay overlay;
+        readonly SmoothWheel wheel;
         public TaskListPanel()
         {
-            AutoScroll = false; overlay = new ScrollOverlay(this); Controls.Add(overlay);
+            AutoScroll = false; overlay = new ScrollOverlay(this); Controls.Add(overlay); wheel=new SmoothWheel(()=>offset,()=>MaxOffset,value=>{offset=value;PositionItems();}); Disposed+=delegate {wheel.Dispose();};VisibleChanged+=delegate {if(!Visible) wheel.Stop();};
             Resize += delegate { LayoutItems(); }; ControlAdded += delegate { LayoutItems(); }; ControlRemoved += delegate { LayoutItems(); };
         }
         public IEnumerable<Control> Items { get { return Controls.Cast<Control>().Where(c => c != overlay); } }
@@ -414,11 +424,11 @@ namespace DesktopTodo
             if (redrawSuspended) { Native.SendMessage(Handle, 0x000B, new IntPtr(1), IntPtr.Zero); redrawSuspended = false; Native.RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero, 0x0085); }
             Invalidate(true);
         }
-        public void ClearItems() { foreach (var c in Items.ToArray()) { Controls.Remove(c); c.Dispose(); } offset = 0; }
+        public void ClearItems() { wheel.Stop(); foreach (var c in Items.ToArray()) { Controls.Remove(c); c.Dispose(); } offset = wheelRemainder = 0; }
         public void AddItem(Control c) { Controls.Add(c); overlay.BringToFront(); }
         public void LayoutItems()
         {
-            if (layingOut || IsDisposed || updateDepth > 0) return; layingOut = true; BeginUpdate();
+            if (layingOut || IsDisposed || updateDepth > 0) return; LayoutPasses++;layingOut = true; BeginUpdate();
             try
             {
                 int gap = Math.Max(3, (int)(4 * CreateScale()));
@@ -444,9 +454,14 @@ namespace DesktopTodo
             try { int y = -offset, gap = Math.Max(3, (int)(4 * CreateScale())); foreach (var c in Items) { c.Location = new Point(0, y); y += c.Height + gap; } overlay.Invalidate(); }
             finally { EndUpdate(); }
         }
-        public void ScrollBy(int amount) { offset = (int)Math.Max(0L, Math.Min((long)MaxOffset, (long)offset + amount)); PositionItems(); }
+        public void ScrollBy(int amount) { wheel.Stop(); offset = (int)Math.Max(0L, Math.Min((long)MaxOffset, (long)offset + amount)); PositionItems(); }
+        public void ScrollWheel(int delta)
+        {
+            wheelRemainder+=delta;int notches=wheelRemainder/120;wheelRemainder%=120;
+            if(notches!=0) wheel.MoveBy(-notches*(int)(56*CreateScale()));
+        }
         protected override void OnMouseWheel(MouseEventArgs e)
-        { ScrollBy(-(e.Delta / 120) * (int)(56 * CreateScale())); var handled = e as HandledMouseEventArgs; if (handled != null) handled.Handled = true; }
+        { ScrollWheel(e.Delta); var handled = e as HandledMouseEventArgs; if (handled != null) handled.Handled = true; }
         class ScrollOverlay : Control
         {
             readonly TaskListPanel owner;
@@ -465,7 +480,7 @@ namespace DesktopTodo
                 using (var p = Shapes.Round(new RectangleF((Width - tw) / 2, y, tw, thumb), 2)) using (var b = new SolidBrush(Color.FromArgb(185, 88, 106, 164))) e.Graphics.FillPath(b, p);
             }
             void Jump(int y) { owner.offset = Math.Max(0, Math.Min(owner.MaxOffset, (int)((float)y / Math.Max(1, Height) * owner.contentHeight - owner.Height / 2))); owner.PositionItems(); }
-            protected override void OnMouseDown(MouseEventArgs e) { owner.draggingScroll = true; Capture = true; Jump(e.Y); }
+            protected override void OnMouseDown(MouseEventArgs e) { owner.wheel.Stop();owner.draggingScroll = true; Capture = true; Jump(e.Y); }
             protected override void OnMouseMove(MouseEventArgs e) { if (owner.draggingScroll) Jump(e.Y); }
             protected override void OnMouseUp(MouseEventArgs e) { owner.draggingScroll = false; Capture = false; }
             protected override void OnMouseWheel(MouseEventArgs e) { owner.OnMouseWheel(e); }
@@ -476,7 +491,7 @@ namespace DesktopTodo
     {
         bool hover, pressed;
         MouseButtons lastMouseButton;
-        public bool AlignLeft;
+        public bool AlignLeft=false;
         public FlatButton(string text, string name)
         {
             Text = text; AccessibleName = name; AccessibleRole = AccessibleRole.PushButton; Cursor = Cursors.Hand; TabStop = true;
@@ -512,9 +527,13 @@ namespace DesktopTodo
             if (BackColor.A == 255)
                 using (var p = Shapes.Round(new RectangleF(0, 0, Width - 1, Height - 1), 5)) using (var b = new SolidBrush(BackColor)) e.Graphics.FillPath(b, p);
             if (Enabled && (hover || pressed)) using (var p = Shapes.Round(new RectangleF(0, 0, Width - 1, Height - 1), 5)) using (var b = new SolidBrush(Color.FromArgb(pressed ? 40 : 20, 90, 113, 198))) e.Graphics.FillPath(b, p);
-            Rectangle textRect = AlignLeft ? new Rectangle(12, 0, Math.Max(1, Width - 24), Height) : ClientRectangle;
-            TextRenderer.DrawText(e.Graphics, Text, Font, textRect, Enabled ? ForeColor : Color.FromArgb(180, 191, 225), (AlignLeft ? TextFormatFlags.Left : TextFormatFlags.HorizontalCenter) | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            DrawButtonContent(e.Graphics);
             if (Focused && ShowFocusCues) using (var pen = new Pen(Color.FromArgb(120, ForeColor))) { pen.DashStyle = DashStyle.Dot; e.Graphics.DrawRectangle(pen, 3, 3, Width - 7, Height - 7); }
+        }
+        protected virtual void DrawButtonContent(Graphics graphics)
+        {
+            Rectangle textRect=AlignLeft ? new Rectangle(12,0,Math.Max(1,Width-24),Height) : ClientRectangle;
+            TextRenderer.DrawText(graphics,Text,Font,textRect,Enabled ? ForeColor : Color.FromArgb(180,191,225),(AlignLeft ? TextFormatFlags.Left : TextFormatFlags.HorizontalCenter) | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
     }
     class HamburgerButton : FlatButton
@@ -616,7 +635,7 @@ namespace DesktopTodo
         readonly ListTitleButton title = new ListTitleButton();
         readonly Label subtitle = new SurfaceLabel(), status = new SurfaceLabel();
         readonly TaskInput input = new TaskInput();
-        readonly FlatButton add = new FlatButton("＋", "添加任务"), menu = new HamburgerButton(), hide = new FlatButton("—", "隐藏到托盘"), undoButton = new FlatButton("撤销", "撤销上一次操作");
+        readonly FlatButton add = new FlatButton("＋", "添加任务"), menu = new HamburgerButton(), hide = new WindowCloseButton(), undoButton = new FlatButton("撤销", "撤销上一次操作");
         readonly PinButton geometryPin = new PinButton();
         readonly NotifyIcon tray = new NotifyIcon();
         readonly System.Windows.Forms.Timer pinTimer = new System.Windows.Forms.Timer(), locationTimer = new System.Windows.Forms.Timer();
@@ -625,39 +644,45 @@ namespace DesktopTodo
         Palette colors;
         string renderedListId;
         int utilityDialogDepth;
-        bool closing, layoutReady, savingBounds;
+        bool layoutReady, savingBounds;
         bool desktopMode = true;
         readonly bool inspectUi;
         readonly string uiTestDirectory;
         readonly StartupService startup;
+        readonly DesktopApplicationContext application;
+        readonly WindowSession windowSession;
         string message;
 
-        public TodoForm(Store store, string diagnostics, bool inspectUi, string uiTestDirectory)
+        public TodoForm(Store store, string diagnostics, bool inspectUi, string uiTestDirectory,DesktopApplicationContext application=null,WindowSession windowSession=null)
         {
-            this.store = store; service = new TaskService(store); diagnosticPath = diagnostics;
+            this.store = store; this.application=application; this.windowSession=windowSession; service = windowSession==null ? new TaskService(store) : windowSession.Service; diagnosticPath = diagnostics;
             startup = new StartupService(diagnostics == null ? (IStartupStore)new RegistryStartupStore() : new MemoryStartupStore(), Application.ExecutablePath);
             this.uiTestDirectory = uiTestDirectory;
             this.inspectUi = inspectUi && diagnostics != null; desktopMode = !this.inspectUi && uiTestDirectory == null;
             Text = "桌面待办"; Name = "DesktopTodo"; AccessibleName = "桌面待办";
-            AutoScaleMode = AutoScaleMode.Dpi; AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = application==null ? AutoScaleMode.Dpi : AutoScaleMode.None; AutoScaleDimensions = new SizeF(96F, 96F);
             Font = new Font("Microsoft YaHei UI", 9F); FormBorderStyle = FormBorderStyle.None;
             DoubleBuffered = true; ShowInTaskbar = this.inspectUi; StartPosition = FormStartPosition.Manual;
             SetStyle(ControlStyles.ResizeRedraw | ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
-            MinimumSize = new Size(320, 390); MaximumSize = new Size(760, 1400);
+            MinimumSize = application==null ? new Size(320, 390) : application.MinimumWindowSize; MaximumSize = application==null ? new Size(760, 1400) : application.MaximumWindowSize;
             Icon = MakeIcon();
             BuildUi(); ApplyTheme();
             BuildDetails();
             UpdateGeometryPin();
             pinTimer.Interval = 3000; pinTimer.Tick += delegate { Pin(); WriteDiagnostics(); }; pinTimer.Start();
             locationTimer.Interval = 500; locationTimer.Tick += delegate { locationTimer.Stop(); SaveBounds(); };
-            tray.Icon = Icon; tray.Text = "桌面待办 · 双击显示"; tray.Visible = uiTestDirectory == null;
-            tray.DoubleClick += delegate { ShowOnDesktop(); };
-            tray.ContextMenuStrip = TrayMenu();
+            if(application==null) { tray.Icon = Icon; tray.Text = "桌面待办 · 双击显示"; tray.Visible = uiTestDirectory == null; tray.DoubleClick += delegate { ShowOnDesktop(); }; tray.ContextMenuStrip = TrayMenu(); }
             ConfigureReminders();
             Resize += delegate { if (layoutReady) { LayoutUi(); QueueBounds(); Invalidate(true); } };
             LocationChanged += delegate { if (layoutReady) QueueBounds(); };
-            FormClosing += delegate(object sender, FormClosingEventArgs e) { if (!SaveDetailDraft()) { e.Cancel = true; closing = false; return; } if (!closing && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } else SaveBounds(); };
-            FormClosed += delegate { if (notifications != null) notifications.Dispose(); tray.Visible = false; tray.Dispose(); pinTimer.Dispose(); locationTimer.Dispose(); detailSaveTimer.Dispose(); reminderTimer.Dispose(); tips.Dispose(); foreach (Font f in rowFonts) f.Dispose(); };
+            FormClosing += delegate(object sender, FormClosingEventArgs e)
+            {
+                if (!SaveDetailDraft()) { e.Cancel = true; return; }
+                SaveBounds();
+                if(application!=null && !application.IsShuttingDown && e.CloseReason==CloseReason.UserClosing)
+                    try { application.MarkWindowClosed(windowSession.Id); } catch(Exception ex) { e.Cancel=true; MessageBox.Show(ex.Message,"无法保存窗口状态"); }
+            };
+            FormClosed += delegate { if (notifications != null) notifications.Dispose(); tray.Visible = false; tray.Dispose(); pinTimer.Dispose(); locationTimer.Dispose(); detailSaveTimer.Dispose(); reminderTimer.Dispose(); tips.Dispose(); foreach (Font f in rowFonts) f.Dispose(); if(Icon!=null) Icon.Dispose(); };
         }
 
         protected override CreateParams CreateParams
@@ -669,14 +694,16 @@ namespace DesktopTodo
             base.OnShown(e);
             var s = service.State;
             float scale = DeviceDpiScale();
-            Size = new Size((int)(Math.Max(320, Math.Min(760, s.Width)) * scale), (int)(Math.Max(390, Math.Min(1400, s.Height)) * scale));
+            var view=windowSession==null ? null : windowSession.Record;
+            int sw=view==null ? s.Width : view.Width,sh=view==null ? s.Height : view.Height,sx=view==null ? s.X : view.X,sy=view==null ? s.Y : view.Y;
+            Size = new Size((int)(Math.Max(320, Math.Min(760, sw)) * scale), (int)(Math.Max(390, Math.Min(1400, sh)) * scale));
             Rectangle area = Screen.PrimaryScreen.WorkingArea;
-            if (s.X != int.MinValue && Screen.AllScreens.Any(x => x.WorkingArea.IntersectsWith(new Rectangle(s.X, s.Y, Width, Height))))
-                Location = new Point(s.X, s.Y);
+            if (sx != int.MinValue && Screen.AllScreens.Any(x => x.WorkingArea.IntersectsWith(new Rectangle(sx, sy, Width, Height))))
+                Location = new Point(sx, sy);
             else Location = new Point(area.Right - Width - 28, area.Top + 72);
             ClampToScreen(); layoutReady = true; LayoutUi(); RenderTasks(); Pin(); WriteDiagnostics();
-            if(diagnosticPath==null && uiTestDirectory==null) try { startup.UpdatePathIfEnabled(); } catch(Exception ex) { message="开机启动路径未更新："+ex.Message; RenderTasks(); }
-            if (diagnosticPath == null && uiTestDirectory == null) InitializeNotifications();
+            if(application==null && diagnosticPath==null && uiTestDirectory==null) try { startup.UpdatePathIfEnabled(); } catch(Exception ex) { message="开机启动路径未更新："+ex.Message; RenderTasks(); }
+            if (application==null && diagnosticPath == null && uiTestDirectory == null) InitializeNotifications();
             if (store.Notice != null) MessageBox.Show(store.Notice, "清单恢复", MessageBoxButtons.OK, MessageBoxIcon.Information);
             if (uiTestDirectory != null)
             {
@@ -693,13 +720,13 @@ namespace DesktopTodo
             header.Controls.Add(title); header.Controls.Add(subtitle); header.Controls.Add(menu); header.Controls.Add(hide); header.Controls.Add(geometryPin);
             title.Text = "待办"; title.AutoSize = false; title.Font = new Font("Microsoft YaHei UI", 23F, FontStyle.Bold);
             subtitle.AutoSize = false; subtitle.Font = new Font("Microsoft YaHei UI", 9F);
-            title.DragRequested += delegate { if(!service.State.GeometryLocked) { Native.ReleaseCapture(); Native.SendMessage(Handle,0xA1,new IntPtr(2),IntPtr.Zero); } };
+            title.DragRequested += delegate { if(!GeometryLocked) { Native.ReleaseCapture(); Native.SendMessage(Handle,0xA1,new IntPtr(2),IntPtr.Zero); } };
             title.Click += delegate { BuildListMenu().Show(title,new Point(0,title.Height+D(4))); };
             subtitle.MouseDown += DragHeader; header.MouseDown += DragHeader;
             menu.Click += delegate { ShowSettings(menu, new Point(0, menu.Height)); };
-            hide.Click += delegate { Hide(); };
+            hide.Click += delegate { Close(); };
             geometryPin.Click += delegate { ToggleGeometryLock(); };
-            tips.SetToolTip(hide, "隐藏到托盘；双击托盘图标重新显示");
+            tips.SetToolTip(hide, "关闭此窗口，内容保留；可从托盘重新打开");
             tips.SetToolTip(title, "点击标题切换列表；拖动标题移动清单");
             inputArea.Controls.Add(input); inputArea.Controls.Add(add);
             input.BorderStyle = BorderStyle.None; input.MaxLength = 2000; input.AccessibleName = "新任务";
@@ -708,11 +735,14 @@ namespace DesktopTodo
             add.Click += delegate { AddTask(); };
             add.Font = new Font("Segoe UI", 19F);
             list.CompletedToggleRequested += delegate
-            { Run(delegate { string id = service.State.SelectedListId; service.Settings(s => { var category = s.Lists.Single(l => l.Id == id); category.CompletedExpanded = !category.CompletedExpanded; }); }, null); };
+            { Run(delegate { string id = CurrentListId; service.Settings(s => { var category = s.Lists.Single(l => l.Id == id); category.CompletedExpanded = !category.CompletedExpanded; }); }, null); };
             list.AccessibleName = "任务清单";
+            list.ReorderRequested+=delegate(object sender,TaskReorderEventArgs e) {Run(delegate {service.ReorderTask(e.Id,e.BeforeId);},"顺序已保存");};
             list.PrimaryAction += delegate(object sender, TaskPointerEventArgs e)
             {
                 if (e.Part == TaskPart.Check) Run(delegate { service.Toggle(e.Id); }, "已保存");
+                else if(e.Part==TaskPart.StepsToggle) Run(delegate { service.Settings(s=> { var task=s.Tasks.Single(t=>t.Id==e.Id); task.StepsExpanded=!task.StepsExpanded; }); },null);
+                else if(e.Part==TaskPart.StepCheck) Run(delegate { service.ToggleStep(e.Id,e.StepId); },"已保存步骤");
                 else if (e.Part == TaskPart.Star) Run(delegate { service.Change(s => { var t = s.Tasks.Single(x => x.Id == e.Id); t.Important = !t.Important; }); }, "已保存");
                 else OpenDetail(e.Id);
             };
@@ -755,7 +785,7 @@ namespace DesktopTodo
         void AddTask()
         {
             string text = input.Text.Trim(); if (text.Length == 0) { input.Focus(); return; }
-            if (Run(delegate { service.Add(text); }, "已保存")) { input.Clear(); list.ScrollToTask(service.State.Tasks.Last().Id); input.Focus(); }
+            if (Run(delegate { service.AddToList(text,CurrentListId); }, "已保存")) { input.Clear(); list.ScrollToTask(service.State.Tasks.Last().Id); input.Focus(); }
         }
         bool Run(Action action, string result)
         {
@@ -764,15 +794,14 @@ namespace DesktopTodo
         }
         void RenderTasks()
         {
-            var current=service.State.Lists.Single(l => l.Id==service.State.SelectedListId);
-            title.Text=current.Name; title.AllowDrag=!service.State.GeometryLocked;
+            var current=service.State.Lists.Single(l => l.Id==CurrentListId);
+            title.Text=current.Name; title.AllowDrag=!GeometryLocked;
             title.AccessibleName="列表："+current.Name+"，点击切换";
             tips.SetToolTip(title,current.Name+"\n点击切换列表；拖动标题移动清单");
             var all = service.State.Tasks.Where(t => t.ListId==current.Id).ToList();
             int pending = all.Count(t => !t.Done);
-            var tasks = all.Where(t => !t.Done).OrderByDescending(t => t.Important).ThenBy(t => t.CreatedUtc)
-                .Concat(all.Where(t => t.Done).OrderByDescending(t => t.CompletedUtc ?? t.CreatedUtc));
-            list.SetTasks(tasks, TaskMetadata, "今天想完成什么？\n\n在下方添加第一件事。", renderedListId != current.Id, current.CompletedExpanded); renderedListId=current.Id;
+            var tasks = service.OrderedTasks(current.Id,false).Concat(service.OrderedTasks(current.Id,true));
+            list.SetTasks(tasks, TaskMetadata, "今天想完成什么？\n\n在下方添加第一件事。", renderedListId != current.Id, current.CompletedExpanded, TaskMetadataItems); renderedListId=current.Id;
             undoButton.Enabled = service.CanUndo; status.Text = message ?? (pending == 0 ? "" : pending + " 件待办");
         }
         void ResizeRows() { list.LayoutItems(); }
@@ -783,7 +812,10 @@ namespace DesktopTodo
             m.AddCommand("任务详情", MenuGlyph.Detail, delegate { OpenDetail(id); });
             var important = m.AddCommand(task.Important ? "取消重要标记" : "标记为重要", MenuGlyph.Star, delegate { Run(delegate { service.Change(s => s.Tasks.Single(t => t.Id == id).Important = !task.Important); }, "已保存"); }); important.ActiveGlyph = task.Important;
             m.AddCommand(task.Done ? "恢复为待办" : "标记为已完成", task.Done ? MenuGlyph.Restore : MenuGlyph.Complete, delegate { Run(delegate { service.Toggle(id); }, "已保存"); });
-            m.AddCommand("移动到列表",MenuGlyph.List,delegate { MoveTaskToList(id); });
+            var destinations=m.AddSubmenu("移动到列表",MenuGlyph.List);
+            foreach(var category in service.State.Lists)
+            {string target=category.Id;var command=destinations.AddCommand(category.Name,target==task.ListId ? MenuGlyph.Complete : MenuGlyph.List,delegate {m.Close();CommitTaskMove(id,target);});command.Enabled=target!=task.ListId;}
+            if(task.Steps.Count>0) m.AddCommand(task.StepsExpanded ? "收起步骤" : "展开步骤",MenuGlyph.List,delegate { Run(delegate {service.Settings(s=>s.Tasks.Single(t=>t.Id==id).StepsExpanded=!task.StepsExpanded);},null); });
             m.AddDivider();
             m.DeleteCommand = m.AddCommand("删除任务", MenuGlyph.Delete, delegate { m.Close(); ConfirmDeleteTask(id); }, "Delete", true);
             return m;
@@ -818,15 +850,17 @@ namespace DesktopTodo
             var m = NewMenu();
             if (inspectUi) m.AddCommand("测试：切换桌面层", MenuGlyph.Position, delegate { desktopMode = !desktopMode; if (desktopMode) Pin(); else Native.SetOwner(Handle, IntPtr.Zero); WriteDiagnostics(); });
             m.AddCommand("设置", MenuGlyph.Settings, delegate { OpenPreferences(); });
+            var newWindow=m.AddCommand("新建窗口",MenuGlyph.Plus,delegate { NewWindow(); }); newWindow.Enabled=application!=null;
             m.AddCommand("新建列表",MenuGlyph.Plus,delegate { CreateListFromUi(); });
             m.AddDivider();
             var undo = m.AddCommand("撤销上一步", MenuGlyph.Undo, delegate { if (SaveDetailDraft()) { Run(delegate { service.Undo(); }, "已撤销"); if (detailRoot.Visible) RefreshDetails(); } }, "Ctrl+Z"); undo.Enabled = service.CanUndo;
-            var resetPosition = m.AddCommand("重置到屏幕右侧", MenuGlyph.Position, delegate { Rectangle a = Screen.PrimaryScreen.WorkingArea; Location = new Point(a.Right - Width - D(28), a.Top + D(72)); }); resetPosition.Enabled = !service.State.GeometryLocked;
+            var resetPosition = m.AddCommand("重置到屏幕右侧", MenuGlyph.Position, delegate { Rectangle a = Screen.PrimaryScreen.WorkingArea; Location = new Point(a.Right - Width - D(28), a.Top + D(72)); }); resetPosition.Enabled = !GeometryLocked;
             m.AddDivider();
             m.AddCommand("导出任务备份", MenuGlyph.Export, delegate { Export(); });
             m.AddCommand("打开数据目录", MenuGlyph.Folder, delegate { System.Diagnostics.Process.Start("explorer.exe", store.DirectoryPath); });
             m.AddDivider();
-            m.AddCommand("退出", MenuGlyph.Exit, delegate { Exit(); }); return m;
+            m.AddCommand("关闭此窗口",MenuGlyph.Exit,delegate { Close(); });
+            m.AddCommand("退出软件", MenuGlyph.Exit, delegate { Exit(); }); return m;
         }
         void OpenPreferences()
         {
@@ -841,13 +875,13 @@ namespace DesktopTodo
                     catch (Exception e) { MessageBox.Show(e.Message, "导出失败"); }
         }
         void ShowOnDesktop() { Show(); ClampToScreen(); Pin(); }
-        void Exit() { closing = true; Close(); }
+        void Exit() { if(application!=null) application.RequestExit(); else Close(); }
         void QueueBounds() { locationTimer.Stop(); locationTimer.Start(); }
         void SaveBounds()
         {
             if (!layoutReady || savingBounds || WindowState != FormWindowState.Normal) return;
             savingBounds = true;
-            try { float scale = DeviceDpiScale(); service.Settings(s => { s.X = Left; s.Y = Top; s.Width = (int)(Width / scale); s.Height = (int)(Height / scale); }); }
+            try { float scale = DeviceDpiScale(); if(application!=null) application.SaveGeometry(windowSession.Id,Bounds);else service.Settings(s => { s.X = Left; s.Y = Top; s.Width = (int)(Width / scale); s.Height = (int)(Height / scale); }); }
             catch (Exception e) { status.Text = "位置未保存：" + e.Message; }
             finally { savingBounds = false; }
         }
@@ -858,15 +892,15 @@ namespace DesktopTodo
             Left = Math.Max(area.Left, Math.Min(Left, area.Right - Width)); Top = Math.Max(area.Top, Math.Min(Top, area.Bottom - Height));
         }
         void DragHeader(object sender, MouseEventArgs e)
-        { if (!service.State.GeometryLocked && e.Button == MouseButtons.Left) { Native.ReleaseCapture(); Native.SendMessage(Handle, 0xA1, new IntPtr(2), IntPtr.Zero); } }
+        { if (!GeometryLocked && e.Button == MouseButtons.Left) { Native.ReleaseCapture(); Native.SendMessage(Handle, 0xA1, new IntPtr(2), IntPtr.Zero); } }
         void ToggleGeometryLock()
         {
-            try { if (!service.State.GeometryLocked) SaveBounds(); service.Settings(s => s.GeometryLocked = !s.GeometryLocked); UpdateGeometryPin(); }
+            try { if (!GeometryLocked) SaveBounds(); if(application!=null) application.SetPinned(windowSession.Id,!GeometryLocked);else service.Settings(s => s.GeometryLocked = !s.GeometryLocked); UpdateGeometryPin(); }
             catch (Exception ex) { MessageBox.Show(ex.Message, "无法保存固定状态"); }
         }
         void UpdateGeometryPin()
         {
-            bool locked = service.State.GeometryLocked;
+            bool locked = GeometryLocked;
             geometryPin.IsPinned = locked; geometryPin.AccessibleName = locked ? "解除位置和大小固定" : "固定位置和大小";
             tips.SetToolTip(geometryPin, locked ? "已固定：点击后允许移动和调整大小" : "固定位置和大小"); geometryPin.Invalidate();
             geometryPin.BackColor = locked ? Color.FromArgb(68, 91, 168) : Color.Transparent;
@@ -875,7 +909,9 @@ namespace DesktopTodo
         }
         protected override void SetBoundsCore(int x, int y, int width, int height, BoundsSpecified specified)
         {
-            if (layoutReady && service != null && service.State.GeometryLocked) { x = Left; y = Top; width = Width; height = Height; }
+            if (layoutReady && service != null && GeometryLocked) { x = Left; y = Top; width = Width; height = Height; }
+            else if(layoutReady && application!=null && !application.IsShuttingDown)
+            {var placed=application.ConstrainWindowBounds(windowSession.Id,new Rectangle(x,y,width,height),Bounds);x=placed.X;y=placed.Y;width=placed.Width;height=placed.Height;}
             base.SetBoundsCore(x, y, width, height, specified);
         }
         void Pin()
@@ -887,11 +923,18 @@ namespace DesktopTodo
         }
         protected override void WndProc(ref Message m)
         {
-            bool locked = layoutReady && service != null && service.State.GeometryLocked;
+            bool locked = layoutReady && service != null && GeometryLocked;
             if (locked && m.Msg == 0x112 && (((long)m.WParam & 0xFFF0) == 0xF000 || ((long)m.WParam & 0xFFF0) == 0xF010)) { m.Result = IntPtr.Zero; return; }
             if (m.Msg == 0x46 && m.LParam != IntPtr.Zero)
             {
                 var p = (Native.WindowPos)Marshal.PtrToStructure(m.LParam, typeof(Native.WindowPos));
+                if(layoutReady && application!=null && !application.IsShuttingDown && !locked && (p.Flags&3)!=3)
+                {
+                    var proposed=new Rectangle((p.Flags&2)!=0 ? Left : p.X,(p.Flags&2)!=0 ? Top : p.Y,(p.Flags&1)!=0 ? Width : p.CX,(p.Flags&1)!=0 ? Height : p.CY);
+                    var safe=application.ConstrainWindowBounds(windowSession.Id,proposed,Bounds);
+                    p.X=safe.X;p.Y=safe.Y;p.CX=safe.Width;p.CY=safe.Height;
+                    if(safe.Location!=Bounds.Location) p.Flags&=~2U;if(safe.Size!=Size) p.Flags&=~1U;
+                }
                 if (desktopMode && utilityDialogDepth == 0 && (p.Flags & 4) == 0) p.After = new IntPtr(1);
                 if (locked) p.Flags |= 0x0001 | 0x0002;
                 Marshal.StructureToPtr(p, m.LParam, false);
@@ -929,7 +972,15 @@ namespace DesktopTodo
         }
         void RunUiTests() { RunRenderTests(); }
         void SavePreview(string path)
-        { using (var bitmap = new Bitmap(Width, Height)) { DrawToBitmap(bitmap, new Rectangle(0, 0, Width, Height)); bitmap.Save(path, System.Drawing.Imaging.ImageFormat.Png); } }
+        {
+            using(var bitmap=new Bitmap(Width,Height,System.Drawing.Imaging.PixelFormat.Format32bppRgb))
+            {
+                DrawToBitmap(bitmap,new Rectangle(0,0,Width,Height));
+                if(list.Visible) using(var scene=list.RenderScene(Color.White)) using(var graphics=Graphics.FromImage(bitmap))
+                    graphics.DrawImage(scene,list.Bounds,0,0,scene.Width,scene.Height,GraphicsUnit.Pixel);
+                bitmap.Save(path,System.Drawing.Imaging.ImageFormat.Png);
+            }
+        }
         static string BitmapSignature(Bitmap bitmap)
         { using (var stream = new MemoryStream()) { bitmap.Save(stream, System.Drawing.Imaging.ImageFormat.Png); using (var hash = SHA256.Create()) return Convert.ToBase64String(hash.ComputeHash(stream.ToArray())); } }
         static Icon MakeIcon()
@@ -1036,6 +1087,8 @@ namespace DesktopTodo
                 }
                 ListTests.Run(Check,root+"-lists");
                 CompletionTests.Run(Check,root+"-completion");
+                WindowTests.Run(Check,root+"-windows");
+                ReorderTests.Run(Check,root+"-reorder");
                 log.Add("PASS: " + count + " checks"); log.Add("Data cases: " + root);
                 File.WriteAllLines(Path.Combine(directory, "self-test.txt"), log, Encoding.UTF8); return 0;
             }
@@ -1065,6 +1118,11 @@ namespace DesktopTodo
             { MessageBox.Show("测试模式必须指定独立的数据目录和诊断输出，不能使用正式清单目录。", "桌面待办"); return 1; }
             try
             {
+                if(diagnostics==null && uiTestDirectory==null && !demo)
+                {
+                    Application.ThreadException+=delegate(object sender,ThreadExceptionEventArgs e) { MessageBox.Show("遇到错误："+e.Exception.Message+"\n已保存的数据仍在本机。","桌面待办"); };
+                    using(var application=new DesktopApplicationContext(Path.Combine(directory,"Shared"))) Application.Run(application); return Environment.ExitCode;
+                }
                 using (var store = new Store(directory))
                 {
                     if (demo && !File.Exists(store.FilePath) && diagnostics != null)
